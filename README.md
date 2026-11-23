@@ -10,7 +10,7 @@ English summary at the bottom.
 | 部件 | 型号 | 状态 |
 |---|---|---|
 | CPU | AMD Ryzen 7 8745HS (Zen 4, Phoenix) | ✅ 原生内核 + AMDRyzenCPUPowerManagement |
-| 核显 | Radeon 780M | ✅ Metal 加速（nullarc，需单独安装）；仅内屏，单一分辨率/刷新率 |
+| 核显 | Radeon 780M | ✅ Metal 加速（nullarc，需单独安装）；内屏单一分辨率/刷新率 |
 | Wi-Fi / 蓝牙 | MediaTek MT7922 | ✅ AirportMtkWlan（含本仓库竞态修复）+ SimpleMtkBt |
 | 有线网卡 | Motorcomm YT6801 | ✅ [yt6801-for-macOS](https://github.com/MiniYv/yt6801-for-macOS) DEXT（系统内安装，需 `dk=0x8001`） |
 | 声卡 | Conexant SN6140 | ✅ AppleALC `alcid=21` + SimpleHDA（扬声器、内置麦克风） |
@@ -19,7 +19,7 @@ English summary at the bottom.
 | 电池 / 电源适配器 | — | ✅ `SSDT-BAT-WUJIE`、`SSDT-AC0-WUJIE` |
 | NVMe | 两块第三方 SSD | ✅ NVMeFix + PCIe ASPM L1 |
 | 摄像头 | UVC | ✅ QuickTime / 腾讯会议可用（第三方应用需用 `tools/tcc/tcc-grant.sh` 授权）；Photo Booth 有画面但上下颠倒 |
-| 外接显示器 | HDMI / USB-C | ❌ GPU 驱动暂不支持 |
+| 外接显示器 | HDMI / USB-C | ✅ 扩展桌面、热插拔、合盖外接；两口可同时用（`phxfb3=1`）。需修改版 nullarc + `tools/hdmi`，最高 340 MHz 像素时钟（4K60 不行），见下文 |
 | 睡眠 | — | ✅ 休眠（S4）：点睡眠/合盖后写镜像断电，按电源键恢复到原桌面（需要本仓库的 WujieSleepPolicy + 修改版 nullarc，见下文）。固件无 S3 |
 | 指纹 | — | ❌ |
 
@@ -151,7 +151,7 @@ USB-C 口（DisplayPort）：Type-C 侧由 EC/PD 固件自己进入 DP 交替模
 ## English
 
 OpenCore 1.0.8 EFI for the MECHREVO WUJIE15XA (Ryzen 7 8745HS, Radeon 780M) running macOS 26 Tahoe.
-Works: 780M Metal acceleration via nullarc (internal panel only), MT7922 Wi-Fi/BT, YT6801 Ethernet (DEXT, `dk=0x8001`), audio, trackpad, battery/AC, brightness keys, NVMe power management.
+Works: 780M Metal acceleration via nullarc, external displays on HDMI and USB-C (see below), MT7922 Wi-Fi/BT, YT6801 Ethernet (DEXT, `dk=0x8001`), audio, trackpad, battery/AC, brightness keys, NVMe power management.
 Sleep works as hibernation (S4): `WujieSleepPolicy.kext`, the ACPI `XS3`->`_S3` patch, OpenCore `HibernateMode=Auto`, the patched nullarc kexts from the `hibernate-resume` branch of QiRanChenk/nullarc and `tools/phxwake`; see the Chinese section above. Not working: S3, external displays, fingerprint.
 `PhxBringup.kext`, `AMFIPass.kext` and `SimpleHDA.kext` are not redistributed — download them from upstream (links above).
 SMBIOS fields are blank: generate your own for `MacBookPro16,1`.
