@@ -21,7 +21,6 @@ English summary at the bottom.
 | 摄像头 | UVC | ✅ QuickTime / 腾讯会议可用（第三方应用需用 `tools/tcc/tcc-grant.sh` 授权）；Photo Booth 有画面但上下颠倒 |
 | 外接显示器 | HDMI / USB-C | ✅ 扩展桌面、热插拔、合盖外接；两口可同时用（`phxfb3=1`）。需修改版 nullarc + `tools/hdmi`，最高 340 MHz 像素时钟（4K60 不行），见下文 |
 | 睡眠 | — | ✅ 休眠（S4）：点睡眠/合盖后写镜像断电，按电源键恢复到原桌面（需要本仓库的 WujieSleepPolicy + 修改版 nullarc，见下文）。固件无 S3 |
-| 指纹 | — | ❌ |
 
 空闲功耗：SoC 封装约 7 W，整机熄屏约 14.5 W（GPU 限频 + 时钟门控后）；看视频约 20–30 W。
 
@@ -152,7 +151,7 @@ USB-C 口（DisplayPort）：Type-C 侧由 EC/PD 固件自己进入 DP 交替模
 
 OpenCore 1.0.8 EFI for the MECHREVO WUJIE15XA (Ryzen 7 8745HS, Radeon 780M) running macOS 26 Tahoe.
 Works: 780M Metal acceleration via nullarc, external displays on HDMI and USB-C (see below), MT7922 Wi-Fi/BT, YT6801 Ethernet (DEXT, `dk=0x8001`), audio, trackpad, battery/AC, brightness keys, NVMe power management.
-Sleep works as hibernation (S4): `WujieSleepPolicy.kext`, the ACPI `XS3`->`_S3` patch, OpenCore `HibernateMode=Auto`, the patched nullarc kexts from the `hibernate-resume` branch of QiRanChenk/nullarc and `tools/phxwake`; see the Chinese section above. Not working: S3, external displays, fingerprint.
+Sleep works as hibernation (S4): `WujieSleepPolicy.kext`, the ACPI `XS3`->`_S3` patch, OpenCore `HibernateMode=Auto`, the patched nullarc kexts from the `hibernate-resume` branch of QiRanChenk/nullarc and `tools/phxwake`; see the Chinese section above. Not working: S3 (the firmware has none).
 `PhxBringup.kext`, `AMFIPass.kext` and `SimpleHDA.kext` are not redistributed — download them from upstream (links above).
 SMBIOS fields are blank: generate your own for `MacBookPro16,1`.
 Source patches for the modified GPL/BSD kexts are in `patches/`.
