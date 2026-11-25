@@ -10,7 +10,7 @@ English summary at the bottom.
 | 部件 | 型号 | 状态 |
 |---|---|---|
 | CPU | AMD Ryzen 7 8745HS (Zen 4, Phoenix) | ✅ 原生内核 + AMDRyzenCPUPowerManagement |
-| 核显 | Radeon 780M | ✅ Metal 加速（nullarc，需单独安装）；内屏单一分辨率/刷新率 |
+| 核显 | Radeon 780M | ✅ Metal 加速（nullarc，需单独安装）；内屏 120 Hz，HiDPI 1280x800 / 1440x900 / 1920x1200 和原生 2560x1600 可切换（需修改版 nullarc，见下文） |
 | Wi-Fi / 蓝牙 | MediaTek MT7922 | ✅ AirportMtkWlan（含本仓库竞态修复）+ SimpleMtkBt |
 | 有线网卡 | Motorcomm YT6801 | ✅ [yt6801-for-macOS](https://github.com/MiniYv/yt6801-for-macOS) DEXT（系统内安装，需 `dk=0x8001`） |
 | 声卡 | Conexant SN6140 | ✅ AppleALC `alcid=21` + SimpleHDA（扬声器、内置麦克风） |
@@ -40,6 +40,7 @@ tools/powerbar/      菜单栏面板：充放电功耗、SoC 功耗、温度、�
 tools/cppc/          CPU 调频服务：开机启用 AMD CPPC，按 powerbar 里选的模式设置能效偏好（需 nullarc PR #21 的 PhxCPPC.kext）
 tools/ryzenstat/     读 MSR / 每核功耗的小工具（需本仓库补丁版 CPU kext）
 tools/hdmi/          HDMI 外接显示器：点亮 HDMI 口、热插拔、按 EDID 选分辨率、DDC/CI 调显示器亮度（见下文"外接显示器"）
+tools/phxboot/       系统更新后自动恢复 nullarc 的 Metal 插件（见下文"系统更新"）
 ```
 
 ## 需要自行下载的文件
@@ -63,7 +64,20 @@ tools/hdmi/          HDMI 外接显示器：点亮 HDMI 口、热插拔、按 ED
 3. EFI 可放在 Windows 的 ESP 上，用 `bcdedit` 或 BIOS 添加 `\EFI\OC\OpenCore.efi` 启动项。
 4. 安装 [yt6801-for-macOS](https://github.com/MiniYv/yt6801-for-macOS) 并在系统设置里允许驱动扩展。
 5. 睡眠：按下文“睡眠（休眠）”一节配置；不配置的话请 `sudo pmset -a disablesleep 1`（无 S3，直接睡眠后无法唤醒）。
-6. 不要直接点系统更新：GPU/网卡驱动与系统版本相关，更新前先备份并确认上游支持。
+6. 系统更新前先备份 EFI，并先打好下文"系统更新"里的补丁。
+7. OpenCore 菜单里多出一个 `NO NAME`（选它会回到菜单）：那是 OpenCore 自己所在的 ESP。`EFI/OC/.contentVisibility`（内容 `Disabled`）把它藏起来。本机键盘在菜单里按 Ctrl+Enter 设默认项不生效，可以在 macOS 里改 OpenCore 转存的启动顺序 `4D1FDA02-38C7-4A6A-9CC6-4BCCA8B30102:OCBtOrder`，把 macOS 的 Boot#### 排到第一。
+
+## 系统更新
+
+26.7.2 → 26.7.3（OTA，`softwareupdate`）实测：OpenCore 里的 kext、辅助内核集合（PhxAccel、VoodooHDA）都不用动。唯一的问题是 nullarc 的 Metal 插件：`install.sh` 把它装在 `/System/Library/CoreServices/CoreTypes.bundle/Contents/Library/PhxGPU`（这个目录是指向数据卷的 firmlink），系统更新会重建这个目录，PhxGPU 被删掉。结果是 Metal 设备数为 0，WindowServer 在 CoreDisplay 里断言 `Failed to create MetalDevice` 连崩 3 次，phxboot 的保护机制把桌面退回固件帧缓冲（只剩一个分辨率、没有加速）。
+
+`tools/phxboot/phxboot-autorestore.patch`（基于 nullarc 0.4.0 的 `phxboot.sh`）在每次开机、WindowServer 取 Metal 设备之前，发现 PhxGPU 缺失就从 `/Users/Shared/gpu/backup/PhxGPU.tgz` 解回。每次正常开机结束时，如果插件或 `nvrm610.conf` 变过，就重新打包这份副本（不含 shader 缓存）。实测：模拟删除后重启，自动恢复，WindowServer 没有崩溃。
+
+```
+sudo patch /Users/Shared/gpu/phxboot.sh tools/phxboot/phxboot-autorestore.patch
+```
+
+打补丁后下次正常开机会自动生成 `PhxGPU.tgz`。已经掉回固件帧缓冲的话，运行 `sudo tools/phxboot/phxgpu-restore.sh` 再重启。重装 nullarc 会覆盖 `phxboot.sh`，需要重新打补丁。
 
 ### boot-args 说明
 
@@ -92,6 +106,16 @@ tools/hdmi/          HDMI 外接显示器：点亮 HDMI 口、热插拔、按 ED
 | `tools/phxwake`（`sudo ./install.sh`） | 每次唤醒后重跑 GPU 初始化（约 3 秒）并触发上面两步 |
 
 注意：唤醒需要按电源键；不要带 `-v` / `debug=0x100` 测试休眠（入睡时会卡死）；一次失败的睡眠可能让 MT7922 无线网卡失灵，需彻底断电（关机、拔电源、长按电源键 20 秒）才能恢复。
+
+## 内屏 HiDPI 与缩放档
+
+nullarc 0.4.0 给内屏只报一个 2560x1600 模式，系统里没有 HiDPI。[QiRanChenk/nullarc](https://github.com/QiRanChenk/nullarc) 的 `scaled-modes` 分支（基于 `hdmi-fb2`）改的是 PhxAccel：
+
+- 原生模式带 HiDPI 标志，系统给出 1280x800 HiDPI。boot-arg `-phxhidpioff` 关掉。
+- 另报 2880x1800、3840x2400 两个模式，系统据此给出 1440x900、1920x1200 HiDPI。选中后 WindowServer 渲染到更大的帧缓冲，放在显存保留区 0x10000000 处（本机 BIOS 的 UMA 帧缓冲为 512 MB），再由显示引擎的 DSCL 缩到面板的 2560x1600。不需要 DML，按固件给内屏管线用的方式（TTU 关闭）只改 viewport、pitch、地址和缩放参数即可。boot-arg `-phxscaleoff` 关掉。
+- 唤醒和休眠恢复时，固件会把面板换回原生扫描，驱动在背光打开前把缩放器设回去；休眠后保留区内容丢失，先清成黑色。
+
+坑：HUBP 的 pitch 必须是 64 像素的倍数，3360x2100（1680x1050 HiDPI）宽度不满足，会斜着错位，所以去掉了（Linux 对这个宽度用的 pitch 是 3392）。帧缓冲必须在 CPU 能访问的范围内，因为 PhxAccel 每帧用 CPU 把 WindowServer 的画面拷到扫描缓冲。
 
 ## 外接显示器（HDMI 口 / USB-C 口）
 
@@ -157,6 +181,8 @@ SMBIOS fields are blank: generate your own for `MacBookPro16,1`.
 Source patches for the modified GPL/BSD kexts are in `patches/`.
 `WujieXhciIntx.kext` (source in `src/`) switches the AMD xHCI controllers from MSI to legacy INTx so HID events raise interrupts without polling (`phxkick=0 wujiexhci=1`).
 `tools/gpucg` enables 780M clock gating (about 2 W less at idle). Do not keep `debug=0x100` for daily use: a panic then halts with all cores spinning and drains the battery.
+Internal panel HiDPI: the `scaled-modes` branch of QiRanChenk/nullarc adds 1280x800, 1440x900 and 1920x1200 HiDPI (the larger modes are rendered at 2880x1800 / 3840x2400 and downscaled by the DCN scaler; `-phxhidpioff`, `-phxscaleoff` turn them off).
+macOS updates (26.7.2 -> 26.7.3 tested): the OpenCore kexts and the Aux KC survive, but the update rebuilds `CoreTypes.bundle/Contents/Library` and deletes nullarc's `PhxGPU` (Metal plugin + Mesa), so WindowServer asserts `Failed to create MetalDevice` and falls back to the firmware framebuffer. `tools/phxboot/phxboot-autorestore.patch` makes `phxboot.sh` restore it at boot from a copy it keeps up to date.
 
 
 ### External display (HDMI)
