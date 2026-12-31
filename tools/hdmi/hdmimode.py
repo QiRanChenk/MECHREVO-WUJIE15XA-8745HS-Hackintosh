@@ -149,6 +149,55 @@ def gen(m, outdir, edid=b'', dp=None, pipe=1):
                 avi += 1
             elif reg in geo: new = geo[reg](old)
             out.append('w %x %x %s' % (reg, new & 0xffffffff, ' '.join(f[3:])))
+        if pipe == 2 and dst == 'signal.txt':
+            # Remap Pipe 1 OTG/OPTC/DCCG/clock registers to Pipe 2 for ODM 2:1 laptops where Pipe 0+1 drive eDP.
+            SIG_P2 = {
+                0x144: 0x148, 0x15a: 0x15b,
+                0x4f9b: 0x4fab, 0x4f9c: 0x4fac, 0x4f9f: 0x4faf, 0x4fa0: 0x4fb0,
+                0x9584: 0x9588, 0x4da6: 0x4e00, 0x4d63: 0x4dbd,
+                0x4d6e: 0x4dc8, 0x4d6f: 0x4dc9, 0x4d70: 0x4dca, 0x4d71: 0x4dcb, 0x4d72: 0x4dcc, 0x4d73: 0x4dcd, 0x4d74: 0x4dce,
+                0x39ee: 0x39ef,
+            }
+            p2_out = []
+            for ol in out:
+                f = ol.split()
+                if not f: p2_out.append(ol); continue
+                if f[0] == 'd' and len(f) >= 3:
+                    w0 = int(f[1], 16); w1 = int(f[2], 16)
+                    if (w0 & 0xffffffff) == 0x10000280 and (w0 >> 32) != 0:
+                        # SET_PIXEL_CLOCK DMUB payload: crtc_id lives in byte 4 of w1 (bits 32..39).
+                        w1 = (w1 & ~0x000000ff00000000) | 0x0000000200000000
+                        p2_out.append('d %016x %016x' % (w0, w1))
+                    else:
+                        p2_out.append(ol)
+                    continue
+                if f[0] != 'w': p2_out.append(ol); continue
+                reg = int(f[1], 16); val = int(f[2], 16); rest = ' '.join(f[3:])
+                if reg == 0x564b:
+                    val = (val & ~0xf) | 2
+                elif reg == 0x4f9b:
+                    reg = 0x4fab; val = 0xfff20000
+                elif 0x506a <= reg <= 0x50df:
+                    reg = reg + 0x80
+                elif reg in SIG_P2:
+                    reg = SIG_P2[reg]
+                p2_out.append('w %x %x %s' % (reg, val & 0xffffffff, rest))
+            out = p2_out
+        if pipe == 2 and dst == 'plane.txt':
+            # Use Pipe 2 plane template (plan_dp2_plane.txt) with Pipe 2 geometry, targeting Head 1 VRAM (0x6000000)
+            # and avoiding DPPCLK_DTO_CTRL pipe-1 enable bit so ODM 2:1 Pipe 0+1 stay undisturbed.
+            geo_p2 = {P2.get(r, r): fn for r, fn in geo.items() if r not in (0x16d, 0x5668, 0x566a, 0x566c, 0x565b)}
+            geo_p2[0x3c6b] = lambda o: {0xf002b: 0xe1021, 0xf002a: 0xe1020}.get(o, o)
+            p2_out = []
+            for pln in open(os.path.join(HERE, 'plan_dp2_plane.txt')).read().split('\n'):
+                f = pln.split()
+                if not f or f[0] != 'w': p2_out.append(pln); continue
+                reg = int(f[1], 16); old = int(f[2], 16)
+                new = geo_p2[reg](old) if reg in geo_p2 and not captured else old
+                if reg == 0x176: new = 0
+                if reg == 0x3c82: new = 0x06000000
+                p2_out.append('w %x %x %s' % (reg, new & 0xffffffff, ' '.join(f[3:])))
+            out = p2_out
         open(os.path.join(outdir, dst), 'w').write('\n'.join(out))
     if dp:      # DisplayPort on the USB-C port: the DP templates with the same geometry, DP DTO, MSA and M/N for the link rate
         lanes, rate = dp
@@ -194,7 +243,7 @@ def gen(m, outdir, edid=b'', dp=None, pipe=1):
 if __name__ == '__main__':
     e = open(sys.argv[1], 'rb').read()
     want = None; dp = None; pipe = 1
-    if '--pipe' in sys.argv:               # --pipe 2: DisplayPort on display pipe 2 (beside HDMI on pipe 1)
+    if '--pipe' in sys.argv:               # --pipe 2: output on display pipe 2 (DP beside HDMI on pipe 1, or HDMI on ODM 2:1 panels)
         i = sys.argv.index('--pipe'); pipe = int(sys.argv[i + 1]); del sys.argv[i:i + 2]
     if '--dp' in sys.argv:                 # --dp <lanes> <rate code>: the trained link; it bounds the pixel clock (8 bpc RGB)
         i = sys.argv.index('--dp'); dp = (int(sys.argv[i + 1]), int(sys.argv[i + 2], 0)); del sys.argv[i:i + 3]

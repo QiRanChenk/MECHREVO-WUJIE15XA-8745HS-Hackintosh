@@ -1,0 +1,9 @@
+# HDMI port off on Pipe 2 (safe for ODM 2:1 internal panels occupying Pipe 0 + Pipe 1):
+# blank HUBP2, transmitter B off, OTG2 off, release DET2, PLL1 off.
+w 3c6b f002b HUBP2_DCHUBP_CNTL
+d 040300013c000180 f600000200005fa0
+s 100
+w 5101 10200 OTG2_OTG_CONTROL
+w 397d 0 DCHUBBUB_DET2_CTRL
+d 0000000010000280 000000ff010f0015
+s 100
