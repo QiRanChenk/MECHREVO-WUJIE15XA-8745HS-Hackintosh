@@ -9,6 +9,7 @@
 // With a monitor on each port (HDMI and USB-C) the USB-C one has the same files with the suffix -dp, and a card of its own.
 // The menu is one panel (a single view in the status item's menu): a readout card and a card per group of controls.
 import Cocoa
+import Carbon.HIToolbox
 import IOKit
 
 func batteryInfo() -> (watts: Double, percent: Int, external: Bool, whLeft: Double?, whFull: Double?, minutes: Int?)? {
@@ -474,6 +475,228 @@ final class ExtMonitor: NSObject {
     }
 }
 
+// ---- the panel's refresh rate -------------------------------------------------------------------------------------------
+// PhxAMDFB lists 60 and 120 Hz for every size. A 60 Hz mode takes effect on the desktop at once; the panel follows when the driver's
+// own checks allow it, and goes back to 120 Hz on a fault. What the panel really does is measured here, from the display
+// controller's frame counter (debug.phx_present), not taken from the setting: that is what the note after a switch and the line in
+// the menu show. If the panel cannot do the 60 Hz that is set, the setting goes back to 120 Hz, so that both say the same.
+// Control-Option-Command-1 goes to 120 Hz without looking at the screen. No privilege is needed for any of it.
+// begin PanelRate
+struct RateState: Equatable {
+    var known = false                // a driver that reports these at all
+    var listed = false, asked = false, low = false, locked = false, ready = false, wait = false, begun = false
+    var why = 0, boot = 0, bootNow = 0
+    init() {}
+    init(_ p: [String: Any]) {
+        func b(_ k: String) -> Bool { (p[k] as? Bool) ?? false }
+        func n(_ k: String) -> Int { (p[k] as? NSNumber)?.intValue ?? 0 }
+        known = p["WJRateBoot"] != nil
+        listed = b("WJMenu"); asked = b("WJRateAsked"); low = b("WJRateLow"); locked = b("WJRateLocked"); ready = b("WJRateReady"); wait = b("WJRateWait"); begun = b("WJRateBegun")
+        why = n("WJRateWhy"); boot = n("WJRateBoot"); bootNow = n("WJRateBootNow")
+    }
+    typealias Say = (String, String) -> String
+    func reason(_ L: Say) -> String {
+        switch why {
+        case 2, 3: return L("画面扫描停住", "the scan stood still")
+        case 4: return L("画面数据供应不上", "the picture data ran short")
+        case 5: return L("屏幕时序被改动", "the panel's timing was changed")
+        case 6: return L("屏幕连接中断", "the link to the panel was lost")
+        case 8: return L("60 Hz 已关闭", "60 Hz is switched off")
+        case 9: return L("切换没有通过检查", "the switch did not pass the checks")
+        default: return L("代码 \(why)", "code \(why)")
+        }
+    }
+    func text(_ hz: Double?, _ L: Say) -> String {
+        let real = hz.map { String(format: L("屏幕实测 %.1f Hz", "Panel measured at %.1f Hz"), $0) } ?? L("屏幕频率测量中", "Measuring the panel")
+        if !listed {
+            if boot == 1 || boot == 3 { return real + L("。上次启动没有正常完成，本次只用 120", ". The last start did not finish: 120 only this time") }
+            if boot == 4 { return real + L("。连续两次启动没有正常完成，60 Hz 已停用", ". Two starts in a row did not finish: 60 Hz is off") }
+            return real + (bootNow == 5 || boot == 5 ? L("。60 Hz 已关闭", ". 60 Hz is switched off") : L("。本次开机没有提供 60 Hz", ". 60 Hz is not offered this time"))
+        }
+        if locked { return real + L("。60 Hz 已停用：", ". 60 Hz is off: ") + reason(L) + L("，重启后可再试", "; try again after a restart") }
+        if asked && !low { return real + (ready ? L("，正在等待切到 60", ", waiting to go to 60") : L("，开机约 1 分钟后切到 60", ", 60 about a minute after the start")) }
+        return real
+    }
+}
+/// A frame count, a line and a time, twice: the panel's rate as the display controller scans it.
+struct ScanStamp { var ns: UInt64 = 0; var frame: UInt32 = 0, line: UInt32 = 0, total: UInt32 = 0
+    init?(_ b: [UInt8]) {
+        func u32(_ o: Int) -> UInt32 { UInt32(b[o]) | UInt32(b[o + 1]) << 8 | UInt32(b[o + 2]) << 16 | UInt32(b[o + 3]) << 24 }
+        guard b.count == 216, u32(0) == 2, u32(4) == 216 else { return nil }
+        ns = UInt64(u32(8)) | UInt64(u32(12)) << 32; frame = u32(16); line = u32(20); total = u32(24)
+        guard total > 0, line < total, frame <= 0xffffff else { return nil }
+    }
+    func rate(since a: ScanStamp) -> Double? {
+        guard ns > a.ns, total == a.total else { return nil }
+        let dt = Double(ns - a.ns) / 1e9, n = Double((frame &- a.frame) & 0xffffff) + (Double(line) - Double(a.line)) / Double(total)
+        return dt > 0.3 && dt < 10 && n >= 0 ? n / dt : nil
+    }
+}
+/// What to say and do after what happened. No AppKit in here: tested on its own.
+struct RateFollower {
+    enum Act: Equatable { case good(Int, Double), bad(String), later(String), to120 }
+    static let settle = 1.2, patience = 60.0, measureLimit = 6.0
+    private var last: RateState? = nil, due: Double? = nil, since: Double? = nil, saidLater = false
+    /// hz: measured over a stretch that began after `clean`; awake: the panel is lit, not asleep
+    private(set) var clean = 0.0
+    mutating func step(_ s: RateState, hz: Double?, awake: Bool, now: Double, _ L: RateState.Say) -> [Act] {
+        defer { last = s }
+        guard s.listed, s.begun, let was = last, was.begun else { clean = now; return [] }     // the start is nobody's switch
+        var a: [Act] = []
+        if s.asked != was.asked || s.low != was.low {
+            clean = now
+            // the driver's own way through a dark screen is not a result: it says so again when it is back at 60
+            if s.asked && was.asked && was.low && !s.low && !s.locked { due = nil } else { due = now + RateFollower.settle }
+            if s.asked && !was.asked { saidLater = false }
+        }
+        if s.asked && !s.low {
+            if s.locked { due = nil; since = nil; return [.bad(s.reason(L)), .to120] }                                  // setting and desktop follow the panel
+            if !awake || !s.ready { since = nil } else if since == nil { since = now }
+            if let t = since, now - t >= RateFollower.patience { since = nil; due = nil; return [.bad(L("屏幕暂时不满足条件", "the panel is not in the right state")), .to120] }
+            if let d = due, now >= d {
+                due = nil
+                if !saidLater { saidLater = true; a.append(.later(!s.ready ? L("开机约 1 分钟后切到 60 Hz", "60 Hz about a minute after the start") : L("屏幕刚点亮或接着外屏，稍后切到 60 Hz", "The panel was just lit, or a display is attached: 60 Hz follows"))) }
+            }
+            return a
+        }
+        since = nil
+        if let d = due, now >= d {
+            let want = s.asked ? 60.0 : 120.0
+            if let hz { due = nil; a.append(abs(hz - want) < want * 0.01 ? .good(Int(want), hz) : .bad(String(format: L("实测 %.1f Hz，与所选不符", "measured %.1f Hz, not what was chosen"), hz))) }
+            else if now >= d + RateFollower.measureLimit { due = nil; a.append(.bad(L("读不到实际频率", "the real rate cannot be read"))) }
+        }
+        return a
+    }
+}
+/// Every start begins at 120 Hz (the owner's choice, 2026-12-31), whatever was in use before. macOS brings back the mode used last;
+/// the driver keeps the panel at 120 until it is told that this is done.
+enum RateStart { case none, to120, tell }
+func rateStart(_ s: RateState, boot: String, seen: String, tries: Int) -> RateStart {
+    if !s.known || !s.listed || s.begun { return .none }
+    return s.asked && boot != seen && tries < 10 ? .to120 : (s.asked && boot != seen ? .none : .tell)
+}
+struct RateMode: Equatable { var w = 0, h = 0, pw = 0, ph = 0; var hz = 0.0 }
+/// The mode of the same size at the other rate; nil unless there is exactly one.
+func rateTwin(_ cur: RateMode, _ all: [RateMode], _ hz: Double) -> Int? {
+    let hit = all.indices.filter { all[$0].w == cur.w && all[$0].h == cur.h && all[$0].pw == cur.pw && all[$0].ph == cur.ph && abs(all[$0].hz - hz) < 1 }
+    return hit.count == 1 ? hit[0] : nil
+}
+// end PanelRate
+
+final class PanelRate: NSObject {
+    let seg = NSSegmentedControl(labels: ["60 Hz", "120 Hz"], trackingMode: .selectOne, target: nil, action: nil)
+    let title = label(size: 12), line = label(size: 11, color: .secondaryLabelColor)
+    var state = RateState(), follower = RateFollower(), hz: Double? = nil
+    var stamps: [(t: Double, s: ScanStamp)] = []
+    var starts = 0, hotKey: EventHotKeyRef? = nil
+    var note: NSPanel? = nil, noteEnd: Timer? = nil
+    func bootID() -> String {
+        var b = [CChar](repeating: 0, count: 64); var n = b.count
+        return sysctlbyname("kern.bootsessionuuid", &b, &n, nil, 0) == 0 ? String(cString: b) : ""
+    }
+    func read() -> RateState {
+        var it: io_iterator_t = 0
+        guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("PhxAMDFB"), &it) == KERN_SUCCESS else { return RateState() }
+        defer { IOObjectRelease(it) }
+        while case let s = IOIteratorNext(it), s != 0 {
+            defer { IOObjectRelease(s) }
+            var u: Unmanaged<CFMutableDictionary>? = nil
+            guard IORegistryEntryCreateCFProperties(s, &u, kCFAllocatorDefault, 0) == KERN_SUCCESS, let p = u?.takeRetainedValue() as? [String: Any] else { continue }
+            if (p["IOFBDependentIndex"] as? NSNumber)?.intValue == 0 { return RateState(p) }
+        }
+        return RateState()
+    }
+    func measure(_ now: Double) {
+        var b = [UInt8](repeating: 0, count: 216); var n = b.count
+        guard sysctlbyname("debug.phx_present", &b, &n, nil, 0) == 0, n == 216, let s = ScanStamp(b) else { stamps = []; hz = nil; return }
+        stamps.append((now, s)); stamps.removeAll { $0.t < max(follower.clean, now - 2.2) }     // nothing from before a switch
+        hz = stamps.first.flatMap { s.rate(since: $0.s) }
+    }
+    @discardableResult func tell(_ v: Int32) -> Bool { var x = v; return sysctlbyname("debug.phx_rates", nil, nil, &x, MemoryLayout<Int32>.size) == 0 }
+    func onConsole() -> Bool { (CGSessionCopyCurrentDictionary() as? [String: Any])?["kCGSSessionOnConsoleKey"] as? Bool ?? false }
+    func panelID() -> CGDirectDisplayID? {
+        var ids = [CGDirectDisplayID](repeating: 0, count: 8); var n: UInt32 = 0
+        guard CGGetOnlineDisplayList(8, &ids, &n) == .success else { return nil }
+        return ids.prefix(Int(n)).first { CGDisplayIsBuiltin($0) != 0 }
+    }
+    @discardableResult func choose(_ hz: Double) -> Bool {
+        func m(_ x: CGDisplayMode) -> RateMode { RateMode(w: x.width, h: x.height, pw: x.pixelWidth, ph: x.pixelHeight, hz: x.refreshRate) }
+        guard let d = panelID(), CGDisplayIsAsleep(d) == 0, let cur = CGDisplayCopyDisplayMode(d),
+              let all = CGDisplayCopyAllDisplayModes(d, [kCGDisplayShowDuplicateLowResolutionModes: true] as CFDictionary) as? [CGDisplayMode] else { return false }
+        let usable = all.filter { $0.isUsableForDesktopGUI() }
+        guard let i = rateTwin(m(cur), usable.map(m), hz) else { return false }
+        var c: CGDisplayConfigRef? = nil
+        guard CGBeginDisplayConfiguration(&c) == .success else { return false }
+        if CGConfigureDisplayWithDisplayMode(c, d, usable[i], nil) != .success { CGCancelDisplayConfiguration(c); return false }
+        return CGCompleteDisplayConfiguration(c, .permanently) == .success
+    }
+    @objc func picked(_ s: NSSegmentedControl) {
+        if !choose(s.selectedSegment == 0 ? 60 : 120) { show(L("没有切换：找不到同一分辨率的这一档", "Not switched: no such mode of this size"), good: false) }
+    }
+    // Control-Option-Command-1, for a picture that cannot be read: the panel first, then the setting. A sound says it was heard.
+    func rescue() { let ok = tell(120); choose(120); NSSound(named: ok ? "Glass" : "Basso")?.play() }
+    func listen() {
+        var kind = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
+        InstallEventHandler(GetApplicationEventTarget(), { _, _, me in
+            Unmanaged<PanelRate>.fromOpaque(me!).takeUnretainedValue().rescue(); return noErr
+        }, 1, &kind, Unmanaged.passUnretained(self).toOpaque(), nil)
+        let id = EventHotKeyID(signature: 0x50687852, id: 1)
+        RegisterEventHotKey(UInt32(kVK_ANSI_1), UInt32(cmdKey | optionKey | controlKey), id, GetApplicationEventTarget(), 0, &hotKey)
+    }
+    // Nothing to click, clicks go through it, gone after five seconds.
+    func notePanel(_ s: String, good: Bool) -> NSPanel {
+        let w = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 100, height: 40), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        w.level = .statusBar; w.isReleasedWhenClosed = false; w.hidesOnDeactivate = false; w.ignoresMouseEvents = true; w.isOpaque = false; w.backgroundColor = .clear; w.hasShadow = true
+        w.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        let icon = symbol(good ? "checkmark.circle.fill" : "exclamationmark.triangle.fill", size: 22); icon.contentTintColor = good ? .systemGreen : .systemOrange
+        let text = label(s, size: 16, weight: .medium); text.maximumNumberOfLines = 3; text.lineBreakMode = .byWordWrapping; text.preferredMaxLayoutWidth = 420
+        let st = hstack([icon, text], spacing: 12); st.edgeInsets = NSEdgeInsets(top: 16, left: 20, bottom: 16, right: 22)
+        let v = NSVisualEffectView(); v.material = .hudWindow; v.state = .active; v.blendingMode = .behindWindow; v.wantsLayer = true; v.layer?.cornerRadius = 14; v.layer?.masksToBounds = true
+        st.translatesAutoresizingMaskIntoConstraints = false; v.addSubview(st); w.contentView = v
+        NSLayoutConstraint.activate([st.leadingAnchor.constraint(equalTo: v.leadingAnchor), st.trailingAnchor.constraint(equalTo: v.trailingAnchor), st.topAnchor.constraint(equalTo: v.topAnchor), st.bottomAnchor.constraint(equalTo: v.bottomAnchor)])
+        w.setContentSize(st.fittingSize)
+        return w
+    }
+    func show(_ s: String, good: Bool) {
+        noteEnd?.invalidate(); note?.orderOut(nil)
+        let w = notePanel(s, good: good); note = w
+        if let f = (NSScreen.screens.first { ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == panelID() } ?? NSScreen.main)?.visibleFrame {
+            w.setFrameOrigin(NSPoint(x: f.midX - w.frame.width / 2, y: f.maxY - w.frame.height - 60))
+        }
+        w.orderFrontRegardless()
+        let t = Timer(timeInterval: 5, repeats: false) { [weak self] _ in self?.note?.orderOut(nil); self?.note = nil }
+        RunLoop.main.add(t, forMode: .common); noteEnd = t
+    }
+    // twice a second
+    func poll() {
+        state = read()
+        let now = ProcessInfo.processInfo.systemUptime, d = UserDefaults.standard
+        if onConsole() {
+            switch rateStart(state, boot: bootID(), seen: d.string(forKey: "rate-boot") ?? "", tries: starts) {
+            case .to120: starts += 1; choose(120)
+            case .tell: if tell(11) { d.set(bootID(), forKey: "rate-boot") }
+            case .none: break
+            }
+        }
+        measure(now)
+        let awake = panelID().map { CGDisplayIsAsleep($0) == 0 } ?? false
+        for a in follower.step(state, hz: hz, awake: awake, now: now, L) {
+            switch a {
+            case .good(let r, let m): show(String(format: L("已切换到 %d Hz（实测 %.1f Hz）", "Now at %d Hz (measured %.1f Hz)"), r, m), good: true)
+            case .bad(let why): show(L("切换失败，屏幕为 120 Hz：", "Not at 60 Hz, the panel is at 120 Hz: ") + why, good: false)
+            case .later(let s): show(s, good: true)
+            case .to120: choose(120)
+            }
+        }
+    }
+    func refresh() {
+        title.superview?.isHidden = !state.known; line.isHidden = !state.known
+        seg.isEnabled = state.listed; seg.selectedSegment = state.listed ? (state.asked ? 0 : 1) : 1
+        title.stringValue = L("屏幕刷新率", "Refresh rate"); line.stringValue = state.text(hz, L)
+        line.toolTip = L("画面看不清时，按 Control-Option-Command-1 回到 120 Hz", "If the picture cannot be read: Control-Option-Command-1 goes back to 120 Hz")
+    }
+}
+
 final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     let cpu = CPUPower()
@@ -606,6 +829,13 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let gpuNow = label(size: 12, mono: true)       // the clock and load the GPU driver's power loop reports (debug.phx_pm_*)
     // display power saving: the root service dcnpm gives the panel's pipe Linux's values and lets DRAM self-refresh
     // (switch /Users/Shared/cppc/dcnpm "on"|"off", state in dcnpm-status "<on|off|fault|wait> <selfrefresh> <external>")
+    // real panel off: the root service edpd (edpctl daemon) cuts the panel's stream, link and power once its backlight has
+    // been at 0 for 10 s, and lights it when the level goes up (switch /Users/Shared/cppc/edpoff "on"|"off", state in
+    // edpoff-status: wait | on | off | dark | fault)
+    let edpSwitch = NSSwitch()
+    let edpLabel = label(size: 12)
+    let edpLine = label(size: 11, color: .secondaryLabelColor)
+    let rate = PanelRate()
     let dcnSwitch = NSSwitch()
     let dcnLabel = label(size: 12)
     let dcnLine = label(size: 11, color: .secondaryLabelColor)
@@ -674,6 +904,22 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         var v: Int32 = 0; var n = MemoryLayout<Int32>.size
         return sysctlbyname(name, &v, &n, nil, 0) == 0 ? Int(v) : nil
     }
+    @objc func toggleEdp(_ s: NSSwitch) { writeLine(modeDir + "/edpoff", s.state == .on ? "on" : "off"); edpSetAt = Date(); refreshEdp() }
+    var edpSetAt = Date.distantPast
+    func refreshEdp() {
+        let want = readLine(modeDir + "/edpoff") != "off"
+        if Date().timeIntervalSince(edpSetAt) > 3 { edpSwitch.state = want ? .on : .off }
+        let st = readLine(modeDir + "/edpoff-status")
+        // no status file = the service is not installed on this machine: no rows for it
+        edpLabel.superview?.isHidden = st.isEmpty; edpLine.isHidden = st.isEmpty
+        switch st {
+        case "on": edpLine.stringValue = L("亮度调到 0 约 10 秒后，面板断电（省约 1.3 W）", "Brightness at 0 for 10 s: the panel is powered off (about 1.3 W)")
+        case "dark": edpLine.stringValue = L("面板已断电，调高亮度即恢复", "Panel off; raise the brightness to light it")
+        case "off": edpLine.stringValue = L("已关闭：亮度 0 时只关背光", "Off: brightness 0 only darkens the backlight")
+        case "fault": edpLine.stringValue = L("面板点亮失败，正在重试", "Lighting the panel failed, trying again")
+        default: edpLine.stringValue = L("等待显卡驱动就绪…", "Waiting for the GPU driver…")
+        }
+    }
     @objc func toggleDcn(_ s: NSSwitch) { writeLine(modeDir + "/dcnpm", s.state == .on ? "on" : "off"); dcnSetAt = Date(); refreshDcn() }
     var dcnSetAt = Date.distantPast
     func refreshDcn() {
@@ -694,6 +940,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
     func refreshGpu() {
         refreshDcn()
+        refreshEdp()
+        rate.refresh()
         if let clk = sysctlInt("debug.phx_pm_gfxclk") {
             let busy = sysctlInt("debug.phx_pm_busy_avg") ?? 0
             gpuNow.stringValue = clk > 0 ? L("当前频率 \(clk) MHz · 负载 \(busy)%", "Clock now \(clk) MHz · load \(busy)%") : L("当前频率：已关核（空闲）", "Clock now: off (idle)")
@@ -810,6 +1058,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         for (i, p) in presets.enumerated() { modeSeg.setLabel(L(p.zh, p.en), forSegment: i) }
         sliderLeft.stringValue = L("性能", "Performance"); sliderRight.stringValue = L("省电", "Saver")
         dcnLabel.stringValue = L("显示省电", "Display power saving")
+        edpLabel.stringValue = L("亮度为 0 时关闭面板", "Panel off at brightness 0")
         gpuAutoLabel.stringValue = L("自动（单屏 800 · 外接屏 1600 MHz）", "Automatic (800 MHz alone, 1600 with a display)")
         lidLabel.stringValue = L("合盖不休眠（继续运行）", "Keep running with the lid closed")
         langButton.title = english ? "中文" : "English"
@@ -846,9 +1095,15 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         gpuSlider.numberOfTickMarks = 19; gpuSlider.allowsTickMarkValuesOnly = true
         gpuValue.alignment = .right; gpuValue.widthAnchor.constraint(equalToConstant: 72).isActive = true
         dcnSwitch.controlSize = .mini; dcnSwitch.target = self; dcnSwitch.action = #selector(toggleDcn(_:))
+        edpSwitch.controlSize = .mini; edpSwitch.target = self; edpSwitch.action = #selector(toggleEdp(_:))
         let gfx = Card([gpuNow, hstack([gpuAutoLabel, spacer(), gpuAuto]), hstack([symbol("speedometer"), gpuSlider, gpuValue]), gpuLine,
-                        hstack([dcnLabel, spacer(), dcnSwitch]), dcnLine])
+                        hstack([dcnLabel, spacer(), dcnSwitch]), dcnLine, hstack([edpLabel, spacer(), edpSwitch]), edpLine,
+                        hstack([rate.title, spacer(), rate.seg]), rate.line])
+        rate.seg.controlSize = .small; rate.seg.target = rate; rate.seg.action = #selector(PanelRate.picked(_:)); rate.line.lineBreakMode = .byWordWrapping; rate.line.maximumNumberOfLines = 2
+        rate.line.preferredMaxLayoutWidth = width - 48
+        gfx.stack.setCustomSpacing(4, after: rate.title.superview ?? rate.title)
         gfx.stack.setCustomSpacing(4, after: dcnLabel.superview ?? dcnLabel)
+        gfx.stack.setCustomSpacing(4, after: edpLabel.superview ?? edpLabel)
         // external display card
         // options card
         lidSwitch.controlSize = .mini; lidSwitch.target = self; lidSwitch.action = #selector(toggleLid(_:))
@@ -881,6 +1136,11 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // .common: the panel keeps updating while the menu is open
         let t = Timer(timeInterval: 2, repeats: true) { _ in self.tick() }
         RunLoop.main.add(t, forMode: .common)
+        if CommandLine.arguments.count < 2 {        // not for a picture of the panel
+            let q = Timer(timeInterval: 0.5, repeats: true) { _ in self.rate.poll() }
+            RunLoop.main.add(q, forMode: .common)
+            rate.listen()
+        }
     }
 
     func tick() {
@@ -967,6 +1227,9 @@ if CommandLine.arguments.count >= 3, CommandLine.arguments[1] == "--snapshot" {
     delegate.gpuValue.stringValue = "1600 MHz"; delegate.gpuSlider.doubleValue = 1600; delegate.gpuAuto.state = .on
     delegate.gpuLine.stringValue = L("当前上限 1600 MHz · 越高越流畅，也越耗电", "Cap now 1600 MHz · higher is smoother and draws more")
     if delegate.sysctlInt("debug.phx_pm_gfxclk") == nil { delegate.gpuNow.stringValue = L("当前频率 1600 MHz · 负载 12%", "Clock now 1600 MHz · load 12%") }
+    delegate.rate.state = RateState(["WJRateBoot": 0, "WJMenu": true, "WJRateAsked": true, "WJRateLow": true, "WJRateReady": true]); delegate.rate.hz = 59.89
+    if CommandLine.arguments.contains("locked") { delegate.rate.state = RateState(["WJRateBoot": 0, "WJMenu": true, "WJRateLocked": true, "WJRateReady": true, "WJRateWhy": 6]); delegate.rate.hz = 119.78 }
+    delegate.rate.refresh()
     if delegate.history.samples.count < 30 {      // a made-up day for the picture
         var smp: [Sample] = []; let now = Date().timeIntervalSince1970; var pct = 96.0
         for i in stride(from: 700, to: 0, by: -1) {
